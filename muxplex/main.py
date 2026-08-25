@@ -5564,22 +5564,81 @@ async def post_agent_provider_credential(
             status_code=400,
             detail=(
                 f"Provider {provider!r} is not settable from this UI (allowed: {allowed}). "
-                "azure-openai and ollama carry a caller-controlled endpoint/host and are refused "
-                "by design; github-copilot is environment-only and a stored key would never reach it."
+                "azure-openai and github-copilot stay refused by design; see "
+                "docs/plans/2026-08-25-openrouter-ollama-provider-design.md §13."
             ),
         )
-    api_key = payload.api_key
-    if not api_key or len(api_key) > 4096 or any(ord(c) < 0x20 for c in api_key):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid API key: empty, too long, or contains control characters.",
-        )
+    _validate_credential_fields(provider, payload.api_key, payload.endpoint)
 
     async with _agent_credential_lock:
-        return await _post_agent_provider_credential_embedded(provider, api_key)
+        return await _post_agent_provider_credential_embedded(
+            provider, payload.api_key, payload.endpoint
+        )
 
 
-async def _post_agent_provider_credential_embedded(provider: str, api_key: str) -> dict:
+def _validate_credential_fields(
+    provider: str, api_key: str | None, endpoint: str | None
+) -> None:
+    """Per-provider field requirements + length/charset bounds (design §4.1,
+    SS7.4). Raises HTTPException(400) on any violation, BEFORE validate_key is
+    ever called -- a malformed payload never reaches the provider.
+
+    * anthropic/openai: api_key required; endpoint rejected (key-only -- the
+      SS7.3 closure for these stays intact).
+    * openrouter: api_key required; endpoint optional.
+    * ollama: endpoint required (host URL); api_key optional (local = none).
+    """
+    from urllib.parse import urlparse
+
+    def _check_api_key(value: str | None) -> None:
+        if not value or len(value) > 4096 or any(ord(c) < 0x20 for c in value):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid API key: empty, too long, or contains control characters.",
+            )
+
+    def _check_endpoint(value: str | None) -> None:
+        if not value:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid endpoint: required for this provider and must not be empty.",
+            )
+        if len(value) > 2048 or any(ord(c) < 0x20 for c in value):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid endpoint: too long or contains control characters.",
+            )
+        parsed = urlparse(value)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid endpoint: must be an absolute http(s) URL.",
+            )
+
+    if provider in _ENV_FIRST_PROVIDERS:
+        _check_api_key(api_key)
+        if endpoint is not None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Provider {provider!r} is key-only; an endpoint is not accepted. "
+                    "Pointing it at a caller-supplied URL would be an exfiltration "
+                    "channel (docs/designs/agent-credentials.md SS7.3)."
+                ),
+            )
+    elif provider == "ollama":
+        _check_endpoint(endpoint)
+        if api_key is not None:
+            _check_api_key(api_key)
+    else:  # openrouter
+        _check_api_key(api_key)
+        if endpoint is not None:
+            _check_endpoint(endpoint)
+
+
+async def _post_agent_provider_credential_embedded(
+    provider: str, api_key: str | None, endpoint: str | None
+) -> dict:
     """Validate-then-persist for the embedded agent path.
 
     No subprocess, no separate service account, no restart -- the
@@ -5587,32 +5646,33 @@ async def _post_agent_provider_credential_embedded(provider: str, api_key: str) 
     the very next turn with no restart at all (see
     ``muxplex.agent_embedded.credentials`` module docstring).
 
-    Read-env-first, honored here too, per the owner's explicit direction
-    ("I'd prefer to read env first, do it right"): if the target
-    provider's credential currently resolves from the environment, a POST
-    here is refused as a NO-OP -- nothing is validated (the submitted key
-    is not what would actually be used) and nothing is written. This is
-    not a silent surprise: the response says exactly why, and the caller
-    (chat.js) renders that explanation instead of a false "Key saved."
-    Unsetting the environment variable is what lets a stored key take
-    effect.
+    Resolution is strategy-aware (design §3): env-first providers
+    (anthropic, openai) keep the owner's "read env first" rule -- if the
+    target provider's credential currently resolves from the environment,
+    a POST here is refused as a NO-OP (nothing validated, nothing written;
+    the response says why). The file-first providers (openrouter, ollama)
+    are UI-source-of-truth -- a POST always proceeds (validate then
+    persist), because the UI value must win over any env fallback.
     """
-    current = agent_embedded_credentials.resolve_status(provider)
-    if current["source"] == "env":
-        env_var = current["env_var"] or _AGENT_PROVIDER_ENV_VARS.get(provider, "")
-        return {
-            "ok": True,
-            "provider": provider,
-            "no_op": True,
-            "restarted": False,
-            "detail": (
-                f"{env_var} is set in this process's environment and always takes "
-                "precedence. Nothing was saved -- unset the environment variable to "
-                "let a stored key take effect."
-            ),
-        }
+    if provider in _ENV_FIRST_PROVIDERS:
+        current = agent_embedded_credentials.resolve_status(provider)
+        if current["source"] == "env":
+            env_var = current["env_var"] or _AGENT_PROVIDER_ENV_VARS.get(provider, "")
+            return {
+                "ok": True,
+                "provider": provider,
+                "no_op": True,
+                "restarted": False,
+                "detail": (
+                    f"{env_var} is set in this process's environment and always takes "
+                    "precedence. Nothing was saved -- unset the environment variable to "
+                    "let a stored key take effect."
+                ),
+            }
 
-    verdict, detail = await agent_embedded_credentials.validate_key(provider, api_key)
+    verdict, detail = await agent_embedded_credentials.validate_key(
+        provider, api_key, endpoint
+    )
     if verdict == "bad_key":
         # NOTHING is written. Live state (env or an existing stored key)
         # untouched (SS0/SS3.3).
@@ -5639,12 +5699,13 @@ async def _post_agent_provider_credential_embedded(provider: str, api_key: str) 
             detail=f"Validation failed before a verdict could be reached: {detail}",
         )
 
-    # verdict == "ok" -- persist for real, to the SAME file
-    # resolve_credential_detailed (and every future turn) already reads.
-    path = agent_embedded_credentials.persist_key(provider, api_key)
+    # verdict == "ok" or "host_ok" (ollama reachable host) -- persist for real,
+    # to the SAME file resolve_file_first / resolve_credential_detailed read.
+    path = agent_embedded_credentials.persist_key(provider, api_key, endpoint)
 
     # Audit line: timestamp, provider, path written. NO key material, not
-    # even masked (SS7.4 of the design doc).
+    # even masked (SS7.4 of the design doc). Endpoint deliberately not echoed
+    # either -- it is caller-controlled and could carry sensitive path data.
     _log.info("agent-credential (embedded): provider=%s written to %s", provider, path)
 
     return {

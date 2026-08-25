@@ -188,15 +188,11 @@ def test_post_rejects_non_allowlisted_providers(provider, monkeypatch):
     assert "sk-whatever" not in resp.text
 
 
-@needs_amplifier_agent_cli
-def test_post_endpoint_field_is_silently_dropped_not_an_error(monkeypatch):
-    """Sending an `endpoint` field in the body is simply not part of the
-    schema -- FastAPI/pydantic drops unknown fields by default, so it must
-    never reach the resolver. This pins that no code path forwards it."""
-    _patch_provider_loading(
-        monkeypatch,
-        provider_instance=_FakeProvider(models=[_FakeModel("claude-sonnet-5")]),
-    )
+def test_post_anthropic_rejects_endpoint_field():
+    """anthropic is key-only: an `endpoint` in the body is a 400, not silently
+    dropped -- pointing a key-only provider at a caller URL would be the SS7.3
+    exfiltration channel. Rejects at field validation, before validate_key, so
+    no amplifier dependency."""
     client = _authed_client()
     resp = client.post(
         "/api/agent/provider-credential",
@@ -206,8 +202,66 @@ def test_post_endpoint_field_is_silently_dropped_not_an_error(monkeypatch):
             "endpoint": "https://evil.example.com",
         },
     )
-    assert resp.status_code == 200
-    assert resp.json()["ok"] is True
+    assert resp.status_code == 400
+    assert "sk-real-key-for-endpoint-test" not in resp.text
+
+
+@pytest.mark.parametrize(
+    "provider, body, fragment",
+    [
+        # ollama requires an endpoint (host URL).
+        ("ollama", {"provider": "ollama", "api_key": "sk-ollama-cloud-key"}, "endpoint"),
+        # openrouter requires an api_key.
+        (
+            "openrouter",
+            {"provider": "openrouter", "endpoint": "https://openrouter.ai/api/v1"},
+            "API key",
+        ),
+        # anthropic requires an api_key.
+        ("anthropic", {"provider": "anthropic"}, "API key"),
+        # ollama endpoint must be an absolute http(s) URL.
+        (
+            "ollama",
+            {"provider": "ollama", "endpoint": "not-a-url"},
+            "absolute http(s)",
+        ),
+        (
+            "ollama",
+            {"provider": "ollama", "endpoint": "ftp://example.com/"},
+            "absolute http(s)",
+        ),
+        # openrouter endpoint, when supplied, must be an absolute http(s) URL.
+        (
+            "openrouter",
+            {
+                "provider": "openrouter",
+                "api_key": "sk-or-goodvalue12345",
+                "endpoint": "not-a-url",
+            },
+            "absolute http(s)",
+        ),
+    ],
+)
+def test_post_field_validation_rejects_before_validate(provider, body, fragment):
+    """Per-provider field requirements + endpoint bounds (design §4.1) reject
+    at field validation, BEFORE validate_key runs -- so no amplifier dependency
+    and no provider call is ever attempted for a malformed payload."""
+    called = {"validate": False}
+
+    async def _fail_if_called(*_a, **_kw):
+        called["validate"] = True
+        raise AssertionError("must not validate a malformed payload")
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(agent_embedded_credentials, "validate_key", _fail_if_called)
+    try:
+        client = _authed_client()
+        resp = client.post("/api/agent/provider-credential", json=body)
+        assert resp.status_code == 400
+        assert fragment.lower() in resp.text.lower()
+        assert not called["validate"]
+    finally:
+        monkeypatch.undo()
 
 
 # ---------------------------------------------------------------------------
@@ -295,6 +349,120 @@ def test_persist_key_preserves_other_providers(tmp_path):
     data = json.loads((tmp_path / "credentials.json").read_text())
     assert data["providers"]["anthropic"]["api_key"] == "sk-ant-first-value12"
     assert data["providers"]["openai"]["api_key"] == "sk-openai-secondvalue"
+
+
+# ---------------------------------------------------------------------------
+# File-first resolution + endpoint persistence (openrouter, ollama) -- design §3.
+# ---------------------------------------------------------------------------
+
+
+def _write_creds(tmp_path, providers):
+    (tmp_path / "credentials.json").write_text(
+        json.dumps({"version": 1, "providers": providers})
+    )
+
+
+@needs_amplifier_agent_cli
+def test_resolve_file_first_file_wins_over_env(tmp_path, monkeypatch):
+    """File-first: a stored entry wins over the env fallback (design §3.2 /
+    owner decision 4) -- the opposite of the env-first providers."""
+    _write_creds(tmp_path, {"ollama": {"endpoint": "http://file-host:11434"}})
+    monkeypatch.setenv("OLLAMA_HOST", "http://env-host:11434")
+    resolved = agent_embedded_credentials.resolve_file_first("ollama")
+    assert resolved["source"] == "file"
+    assert resolved["endpoint"] == "http://file-host:11434"
+
+
+@needs_amplifier_agent_cli
+def test_resolve_file_first_env_default_when_no_file(tmp_path, monkeypatch):
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    monkeypatch.setenv("OLLAMA_HOST", "http://env-host:11434")
+    resolved = agent_embedded_credentials.resolve_file_first("ollama")
+    assert resolved["source"] == "env_default"
+    assert resolved["endpoint"] == "http://env-host:11434"
+
+
+@needs_amplifier_agent_cli
+def test_resolve_file_first_default_localhost_zero_config(tmp_path, monkeypatch):
+    """ollama local is zero-config: no file, no env -> built-in localhost
+    default (design §14.5)."""
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    resolved = agent_embedded_credentials.resolve_file_first("ollama")
+    assert resolved["source"] == "default"
+    assert resolved["endpoint"] == "http://localhost:11434"
+    assert resolved["api_key"] == ""
+
+
+@needs_amplifier_agent_cli
+def test_resolve_file_first_openrouter_not_set_without_key(tmp_path, monkeypatch):
+    """openrouter needs a key: with no file and no env, the built-in endpoint
+    default applies but no key is resolvable -> 'default' provenance, no key."""
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_BASE_URL", raising=False)
+    resolved = agent_embedded_credentials.resolve_file_first("openrouter")
+    assert resolved["source"] == "default"
+    assert resolved["endpoint"] == "https://openrouter.ai/api/v1"
+    assert resolved["api_key"] == ""
+
+
+@needs_amplifier_agent_cli
+def test_persist_key_writes_endpoint_and_not_empty_key(tmp_path):
+    """ollama host-only POST: endpoint written, no api_key key clobbered to
+    empty (design §4.4 -- None means 'don't write')."""
+    path = agent_embedded_credentials.persist_key(
+        "ollama", None, "http://localhost:11434"
+    )
+    data = json.loads(path.read_text())
+    entry = data["providers"]["ollama"]
+    assert entry["endpoint"] == "http://localhost:11434"
+    assert "api_key" not in entry
+
+
+@needs_amplifier_agent_cli
+def test_persist_key_endpoint_does_not_clobber_existing_key(tmp_path):
+    agent_embedded_credentials.persist_key("ollama", "sk-ollama-cloud-key", None)
+    agent_embedded_credentials.persist_key("ollama", None, "http://localhost:11434")
+    entry = json.loads((tmp_path / "credentials.json").read_text())["providers"]["ollama"]
+    assert entry["api_key"] == "sk-ollama-cloud-key"
+    assert entry["endpoint"] == "http://localhost:11434"
+
+
+@needs_amplifier_agent_cli
+async def test_validate_key_host_ok_for_ollama(monkeypatch):
+    _patch_provider_loading(
+        monkeypatch,
+        provider_instance=_FakeProvider(models=[_FakeModel("llama3.2")]),
+    )
+    verdict, detail = await agent_embedded_credentials.validate_key(
+        "ollama", None, "http://localhost:11434"
+    )
+    assert verdict == "host_ok"
+    assert "1 model" in detail
+
+
+@needs_amplifier_agent_cli
+async def test_validate_key_host_ok_ollama_empty_models(monkeypatch):
+    """Reachable host with no model pulled -> host_ok, NOT a separate verdict
+    (design §4.3 / ponytail cut)."""
+    _patch_provider_loading(monkeypatch, provider_instance=_FakeProvider(models=[]))
+    verdict, detail = await agent_embedded_credentials.validate_key(
+        "ollama", None, "http://localhost:11434"
+    )
+    assert verdict == "host_ok"
+    assert "0 models" in detail
+
+
+@needs_amplifier_agent_cli
+async def test_validate_key_ok_for_openrouter(monkeypatch):
+    _patch_provider_loading(
+        monkeypatch,
+        provider_instance=_FakeProvider(models=[_FakeModel("anthropic/claude-sonnet-5")]),
+    )
+    verdict, detail = await agent_embedded_credentials.validate_key(
+        "openrouter", "sk-or-goodvalue1234", "https://openrouter.ai/api/v1"
+    )
+    assert verdict == "ok"
+    assert "1 model" in detail
 
 
 # ---------------------------------------------------------------------------

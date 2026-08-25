@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +58,36 @@ ALLOWED_PROVIDERS: frozenset[str] = frozenset(
     {"anthropic", "openai", "openrouter", "ollama"}
 )
 
+#: Providers that keep the env-first resolution model (env wins, a UI POST is a
+#: no-op when env is set -> configured_shadowed). Mirrors main.py's
+#: ``_ENV_FIRST_PROVIDERS``. The two endpoint providers (openrouter, ollama) are
+#: file-first -- UI is source of truth, env is a first-run fallback only.
+ENV_FIRST_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai"})
+
+#: api_key env var per provider. Mirrors main.py's ``_AGENT_PROVIDER_ENV_VARS``
+#: (duplicated so this module stays a leaf; a test pins them equal).
+ENV_VARS: dict[str, str] = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "ollama": "OLLAMA_API_KEY",  # optional -- ollama local needs no key
+}
+
+#: endpoint/host env var per file-first provider (env as first-run fallback).
+#: Key-only providers have no host env var. Mirrors main.py's
+#: ``_AGENT_PROVIDER_HOST_ENV_VARS`` (pinned equal by a test).
+HOST_ENV_VARS: dict[str, str] = {
+    "ollama": "OLLAMA_HOST",
+    "openrouter": "OPENROUTER_BASE_URL",
+}
+
+#: Default endpoint when no file entry and no env var is set. ollama local
+#: works zero-config (design §14.5); openrouter defaults to its public API.
+DEFAULT_ENDPOINTS: dict[str, str] = {
+    "ollama": "http://localhost:11434",
+    "openrouter": "https://openrouter.ai/api/v1",
+}
+
 
 def _mask(value: str) -> str:
     """Display-safe redaction: first 6 + last 4 chars.
@@ -74,17 +105,88 @@ def _mask(value: str) -> str:
     return f"{value[:6]}...{value[-4:]}"
 
 
+def resolve_file_first(provider: str) -> dict[str, Any]:
+    """File-first credential resolution for the endpoint providers (openrouter,
+    ollama) -- the UI is the source of truth and env is a first-run fallback
+    only (design §3.2 / owner decision 4). File entry wins over env; a
+    built-in default endpoint (ollama localhost, openrouter public API) wins
+    over nothing; ollama local is zero-config (design §14.5).
+
+    Returns ``{"source", "api_key", "endpoint"}`` where *source* is the
+    provenance tag:
+
+    * ``"file"``        -- a credentials.json entry exists for this provider.
+    * ``"env_default"`` -- no file entry, but an env var (``OPENROUTER_API_KEY``,
+                          ``OLLAMA_HOST``, ...) supplied the value.
+    * ``"default"``     -- no file, no env, but a built-in default endpoint
+                          applies (ollama ``http://localhost:11434``).
+    * ``"not_set"``     -- nothing resolvable.
+
+    Reads the SAME credentials.json :func:`persist_key` writes, via the
+    library's own ``_load_credentials`` primitive (no format reimplementation,
+    same rationale as persist_key).
+    """
+    from amplifier_agent_cli.admin.auth import _load_credentials
+
+    try:
+        data = _load_credentials()
+    except Exception:  # noqa: BLE001 -- missing/corrupt file -> treat as no entry
+        data = {}
+    providers = data.get("providers") if isinstance(data, dict) else None
+    entry = providers.get(provider) if isinstance(providers, dict) else None
+    if isinstance(entry, dict) and (entry.get("api_key") or entry.get("endpoint")):
+        return {
+            "source": "file",
+            "api_key": entry.get("api_key", ""),
+            "endpoint": entry.get("endpoint", ""),
+        }
+
+    # No file entry -> env as first-run fallback.
+    api_key = os.environ.get(ENV_VARS.get(provider, ""), "") if provider in ENV_VARS else ""
+    endpoint = (
+        os.environ.get(HOST_ENV_VARS[provider], "")
+        if provider in HOST_ENV_VARS
+        else ""
+    )
+    if api_key or endpoint:
+        return {"source": "env_default", "api_key": api_key, "endpoint": endpoint}
+
+    # No env either -> built-in default endpoint, if any (ollama localhost).
+    default_ep = DEFAULT_ENDPOINTS.get(provider, "")
+    if default_ep:
+        return {"source": "default", "api_key": "", "endpoint": default_ep}
+    return {"source": "not_set", "api_key": "", "endpoint": ""}
+
+
 def resolve_status(provider: str) -> dict[str, Any]:
     """Resolve one provider's credential status for the Settings -> Agent
-    panel: source (``"env"`` | ``"file"`` | ``"not_set"``), masked display
-    value, and the env var name a user would export to override a stored
-    key.
+    panel: source (``"env"`` | ``"file"`` | ``"env_default"`` | ``"default"`` |
+    ``"not_set"``), masked display value, the env var name a user would export
+    to override a stored key, and (for endpoint providers) the resolved
+    endpoint.
 
-    Pure and synchronous -- only imports
-    ``amplifier_agent_cli.provider_sources`` (no bundle preparation), so it
-    is cheap to call on every ``GET /api/agent/provider-credential``
-    without waiting on the embedded runner's ``_get_prepared()``.
+    Two resolution strategies (design §3): env-first for the key-only providers
+    (anthropic, openai -- env wins, ``configured_shadowed`` when set), file-first
+    for the endpoint providers (openrouter, ollama -- UI is source of truth).
+
+    Pure and synchronous -- env-first imports
+    ``amplifier_agent_cli.provider_sources`` (no bundle preparation), file-first
+    imports ``amplifier_agent_cli.admin.auth._load_credentials``; both are cheap
+    to call on every ``GET /api/agent/provider-credential`` without waiting on
+    the embedded runner's ``_get_prepared()``.
     """
+    if provider not in ENV_FIRST_PROVIDERS:
+        resolved = resolve_file_first(provider)
+        masked = _mask(resolved["api_key"]) if resolved["api_key"] else None
+        status: dict[str, Any] = {
+            "source": resolved["source"],
+            "masked": masked,
+            "env_var": ENV_VARS.get(provider, ""),
+        }
+        if provider in HOST_ENV_VARS:
+            status["endpoint"] = resolved["endpoint"]
+        return status
+
     from amplifier_agent_cli.provider_sources import resolve_credential_detailed
 
     resolution = resolve_credential_detailed(provider)
@@ -97,21 +199,60 @@ def resolve_status(provider: str) -> dict[str, Any]:
     }
 
 
+def _validation_credentials(
+    provider: str, api_key: str | None, endpoint: str | None
+) -> dict[str, str]:
+    """Build the credentials dict :func:`validate_key` passes to
+    ``_try_instantiate_provider``, which unpacks ``api_key``/``base_url``/
+    ``host`` into the provider constructor kwargs and tries the
+    Azure/OpenAI and Ollama signatures (design §4.3).
+
+    * openrouter reuses the openai module -> ``base_url``.
+    * ollama -> ``host`` (no key for local; ``api_key`` only if the caller
+      supplied one, for Ollama Cloud / bearer proxies -- the constructor
+      signature that accepts it is the one that wins).
+    * anthropic/openai -> ``api_key`` only (key-only providers).
+    """
+    if provider == "openrouter":
+        return {
+            "api_key": api_key or "",
+            "base_url": endpoint or DEFAULT_ENDPOINTS["openrouter"],
+        }
+    if provider == "ollama":
+        creds: dict[str, str] = {"host": endpoint or DEFAULT_ENDPOINTS["ollama"]}
+        if api_key:
+            creds["api_key"] = api_key
+        return creds
+    return {"api_key": api_key or ""}
+
+
 async def validate_key(
-    provider: str, api_key: str, *, timeout_seconds: float = 15.0
+    provider: str,
+    api_key: str | None = None,
+    endpoint: str | None = None,
+    *,
+    timeout_seconds: float = 15.0,
 ) -> tuple[str, str]:
-    """Validate *api_key* for *provider* with a REAL, lightweight provider
-    call -- the in-process equivalent of the sidecar's scratch-home
+    """Validate *api_key* / *endpoint* for *provider* with a REAL, lightweight
+    provider call -- the in-process equivalent of the sidecar's scratch-home
     ``auth set`` + ``models list --provider`` validation (see
-    docs/designs/agent-credentials.md SS3.3). Never touches the
-    credentials file or any process-wide state: the candidate key is used
-    to instantiate the provider class directly and discarded when this
-    function returns, so a concurrent turn using the REAL stored/env
-    credential is never at risk.
+    docs/designs/agent-credentials.md SS3.3). Never touches the credentials
+    file or any process-wide state: the candidate key is used to instantiate
+    the provider class directly and discarded when this function returns, so
+    a concurrent turn using the REAL stored/env credential is never at risk.
+
+    *endpoint* is passed to the provider constructor as ``base_url``
+    (openrouter, reusing the openai module) or ``host`` (ollama) via the
+    credentials dict -- ``_try_instantiate_provider`` unpacks those into
+    constructor kwargs and tries the Azure/OpenAI and Ollama signatures
+    (design §4.3; confirmed against amplifier-agent's
+    ``admin.models._try_instantiate_provider``).
 
     Returns ``(verdict, detail)``:
 
     * ``"ok"``             -- key accepted; detail names how many models came back.
+    * ``"host_ok"``        -- ollama host reachable (no key needed); detail names
+                            the model count (possibly 0 -- not a separate verdict).
     * ``"bad_key"``        -- the provider rejected the credential (401/auth error).
     * ``"unreachable"``    -- timeout or a non-auth connection error.
     * ``"module_missing"`` -- the provider's Python module isn't installed.
@@ -148,9 +289,8 @@ async def validate_key(
     if provider_class is None:
         return "error", f"no provider class found for {provider!r}"
 
-    instance = _try_instantiate_provider(
-        provider_class, credentials={"api_key": api_key}
-    )
+    creds = _validation_credentials(provider, api_key, endpoint)
+    instance = _try_instantiate_provider(provider_class, credentials=creds)
     if instance is None:
         return "error", f"could not instantiate the {provider!r} provider class"
 
@@ -189,33 +329,39 @@ async def validate_key(
                 else:
                     close()
 
+    # ollama local: a reachable host is a success even with no key (host_ok).
+    # An empty model list is NOT a separate verdict -- the detail string
+    # carries that, reusing the azure-openai "0 models" pattern (design §4.3).
+    success_verdict = "host_ok" if provider == "ollama" else "ok"
     if not models:
         # Some providers (azure-openai) legitimately return an empty list
         # by design even with a valid key -- matches list_provider_models's
         # own "no live model list available" advisory rather than treating
         # empty as failure (see amplifier_agent_cli/admin/models.py's
         # docstring contract table).
-        return "ok", "0 models returned (may be expected for this provider)"
-    return "ok", f"{len(models)} model(s) returned"
+        return success_verdict, "0 models returned (may be expected for this provider)"
+    return success_verdict, f"{len(models)} model(s) returned"
 
 
-def persist_key(provider: str, api_key: str) -> Path:
-    """Write *api_key* to the SAME credentials file
-    ``resolve_credential_detailed`` (and therefore every embedded turn)
-    already reads -- ``~/.amplifier-agent/credentials.json`` /
-    ``$AMPLIFIER_AGENT_HOME``, mode 0600. Reuses the library's own
-    load/save primitives
-    (``amplifier_agent_cli.admin.auth._load_credentials`` /
-    ``_save_credentials``) rather than hand-writing the file's JSON, for
-    the exact reason docs/designs/agent-credentials.md SS3.2 gives for the
-    sidecar's ``auth set`` call: the v1 envelope + legacy-shape upgrade
-    path is owned by amplifier-agent, not muxplex, and reimplementing it
-    creates a drift surface that breaks silently on an amplifier-agent
-    upgrade.
+def persist_key(
+    provider: str, api_key: str | None = None, endpoint: str | None = None
+) -> Path:
+    """Write *api_key* and/or *endpoint* to the SAME credentials file
+    ``resolve_credential_detailed`` / :func:`resolve_file_first` (and therefore
+    every embedded turn) already reads -- ``~/.amplifier-agent/credentials.json``
+    / ``$AMPLIFIER_AGENT_HOME``, mode 0600. Reuses the library's own load/save
+    primitives (``amplifier_agent_cli.admin.auth._load_credentials`` /
+    ``_save_credentials``) rather than hand-writing the file's JSON, for the
+    exact reason docs/designs/agent-credentials.md SS3.2 gives for the
+    sidecar's ``auth set`` call: the v1 envelope + legacy-shape upgrade path is
+    owned by amplifier-agent, not muxplex, and reimplementing it creates a
+    drift surface that breaks silently on an amplifier-agent upgrade.
 
-    Only ever called after :func:`validate_key` returns ``"ok"`` -- see
-    docs/designs/agent-credentials.md SS3.3 ("validate before
-    persisting").
+    *api_key*/*endpoint* are written only when not None, so an ollama host-only
+    POST (no key) does not overwrite an existing key with an empty string, and an
+    openrouter key-only POST does not clobber a previously-set endpoint. Only
+    ever called after :func:`validate_key` returns a success verdict -- see
+    docs/designs/agent-credentials.md SS3.3 ("validate before persisting").
     """
     from amplifier_agent_cli.admin.auth import (
         _load_credentials,
@@ -230,7 +376,10 @@ def persist_key(provider: str, api_key: str) -> Path:
     entry = providers.get(provider) or {}
     if not isinstance(entry, dict):
         entry = {}
-    entry["api_key"] = api_key
+    if api_key is not None:
+        entry["api_key"] = api_key
+    if endpoint is not None:
+        entry["endpoint"] = endpoint
     providers[provider] = entry
     return _save_credentials(data)
 
