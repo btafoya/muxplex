@@ -5717,6 +5717,23 @@ async def _post_agent_provider_credential_embedded(
     }
 
 
+@app.get("/api/agent/models/{provider}")
+async def get_agent_models(provider: str) -> dict:
+    """Live model list for *provider*'s model picker (design §7). Additive --
+    new endpoint, no change to existing routes. Uses the provider's
+    strategy-resolved credentials (env-first for anthropic/openai, file-first
+    for openrouter/ollama); never echoes a key. An unconfigured provider returns
+    an empty list with a ``detail`` advisory rather than an error, so the picker
+    renders "no models yet" instead of a hard failure.
+    """
+    if provider not in _AGENT_CREDENTIAL_ALLOWED_PROVIDERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown provider {provider!r}.",
+        )
+    return await agent_embedded_credentials.list_provider_models(provider)
+
+
 @app.post("/api/federation/{device_id}/connect/{session_name}")
 async def federation_connect(
     device_id: str, session_name: str, request: Request

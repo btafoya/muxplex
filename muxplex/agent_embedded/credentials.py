@@ -226,6 +226,58 @@ def _validation_credentials(
     return {"api_key": api_key or ""}
 
 
+def _provider_module_name(provider: str) -> str:
+    """The amplifier provider-module short-name to load/resolve for *provider*.
+    openrouter reuses the openai module (design §1); every other provider maps
+    to itself."""
+    return "openai" if provider == "openrouter" else provider
+
+
+def _load_provider_instance(
+    provider: str, api_key: str | None, endpoint: str | None
+) -> tuple[Any, tuple[str, str] | None]:
+    """Load + instantiate *provider*'s provider class with provider-aware
+    credentials. Returns ``(instance, error)`` where *error* is a ``(verdict,
+    detail)`` pair on failure or ``None`` on success.
+
+    Shared by :func:`validate_key` (which classifies the ``list_models`` call
+    into verdicts) and :func:`list_provider_models` (which returns the list).
+    Reaching into ``amplifier_agent_cli.admin.models``' leading-underscore
+    helpers is deliberate, not an accident: there is no public
+    validate-without-persisting API upstream yet, and ``load_provider_class``
+    alone collapses "module not installed" and "no provider class found" into a
+    silent None, which would lose the bad_key/unreachable/module_missing
+    distinction -- so the private loader is used directly to keep that taxonomy.
+    """
+    try:
+        from amplifier_agent_cli.admin.models import (
+            _load_provider_module,
+            _try_instantiate_provider,
+            load_provider_class,
+        )
+    except ImportError as exc:
+        return None, ("error", f"amplifier-agent CLI package not importable: {exc}")
+
+    module = _provider_module_name(provider)
+    try:
+        _load_provider_module(module)
+    except ImportError as exc:
+        return None, (
+            "module_missing",
+            f"provider module not installed for {provider!r}: {exc}",
+        )
+    provider_class = load_provider_class(module)
+    if provider_class is None:
+        return None, ("error", f"no provider class found for {provider!r}")
+    instance = _try_instantiate_provider(
+        provider_class,
+        credentials=_validation_credentials(provider, api_key, endpoint),
+    )
+    if instance is None:
+        return None, ("error", f"could not instantiate the {provider!r} provider class")
+    return instance, None
+
+
 async def validate_key(
     provider: str,
     api_key: str | None = None,
@@ -258,41 +310,9 @@ async def validate_key(
     * ``"module_missing"`` -- the provider's Python module isn't installed.
     * ``"error"``          -- couldn't even attempt the call (bad plumbing).
     """
-    try:
-        # Reaching into amplifier_agent_cli.admin.models' leading-underscore
-        # helpers is deliberate, not an accident: this package already
-        # imports amplifier-agent's private internals elsewhere (see
-        # runner.py's module docstring) because there is no public
-        # "validate a credential without persisting it" API upstream yet.
-        # `load_provider_class` alone collapses "module not installed" and
-        # "no provider class found" into a silent None, which would lose
-        # the bad_key/unreachable/module_missing distinction the sidecar's
-        # own validation reported -- so the private loader is used
-        # directly to keep that taxonomy intact.
-        from amplifier_agent_cli.admin.models import (
-            _load_provider_module,
-            _try_instantiate_provider,
-            load_provider_class,
-        )
-    except ImportError as exc:
-        return "error", f"amplifier-agent CLI package not importable: {exc}"
-
-    try:
-        _load_provider_module(provider)
-    except ImportError as exc:
-        return (
-            "module_missing",
-            f"provider module not installed for {provider!r}: {exc}",
-        )
-
-    provider_class = load_provider_class(provider)
-    if provider_class is None:
-        return "error", f"no provider class found for {provider!r}"
-
-    creds = _validation_credentials(provider, api_key, endpoint)
-    instance = _try_instantiate_provider(provider_class, credentials=creds)
-    if instance is None:
-        return "error", f"could not instantiate the {provider!r} provider class"
+    instance, err = _load_provider_instance(provider, api_key, endpoint)
+    if err is not None:
+        return err
 
     try:
         list_models = instance.list_models
@@ -341,6 +361,62 @@ async def validate_key(
         # docstring contract table).
         return success_verdict, "0 models returned (may be expected for this provider)"
     return success_verdict, f"{len(models)} model(s) returned"
+
+
+async def list_provider_models(
+    provider: str, *, timeout_seconds: float = 15.0
+) -> dict[str, Any]:
+    """Return ``{"models": [...], "source": ...}`` for *provider*'s model picker
+    (design §7), using the provider's strategy-resolved credentials (env-first
+    for anthropic/openai, file-first for openrouter/ollama). On any failure
+    returns ``{"models": [], "source": ..., "detail": ...}`` -- the picker
+    surfaces *detail* as an advisory (e.g. ollama reachable but no model pulled,
+    or openrouter key invalid). Shares :func:`_load_provider_instance` with
+    :func:`validate_key` so the picker and the validator never drift.
+    """
+    if provider in ENV_FIRST_PROVIDERS:
+        from amplifier_agent_cli.provider_sources import resolve_credential_detailed
+
+        resolution = resolve_credential_detailed(provider)
+        if not resolution.resolved:
+            return {"models": [], "source": "not_set", "detail": "no credential resolvable"}
+        api_key = resolution.fields.get("api_key", "")
+        endpoint = None
+        source = resolution.source
+    else:
+        resolved = resolve_file_first(provider)
+        api_key = resolved["api_key"]
+        endpoint = resolved["endpoint"]
+        source = resolved["source"]
+
+    instance, err = _load_provider_instance(provider, api_key, endpoint)
+    if err is not None:
+        return {"models": [], "source": source, "detail": err[1]}
+    try:
+        list_models = instance.list_models
+        if asyncio.iscoroutinefunction(list_models):
+            models = await asyncio.wait_for(list_models(), timeout=timeout_seconds)
+        else:
+            models = await asyncio.wait_for(
+                asyncio.to_thread(list_models), timeout=timeout_seconds
+            )
+    except TimeoutError:
+        return {"models": [], "source": source, "detail": f"timed out after {timeout_seconds}s"}
+    except Exception as exc:  # noqa: BLE001 -- surfaced verbatim to the picker
+        return {"models": [], "source": source, "detail": f"{type(exc).__name__}: {exc}"}
+    finally:
+        close = getattr(instance, "close", None)
+        if callable(close):
+            with contextlib.suppress(Exception):
+                if asyncio.iscoroutinefunction(close):
+                    await close()
+                else:
+                    close()
+
+    return {
+        "models": [getattr(m, "id", str(m)) for m in (models or [])],
+        "source": source,
+    }
 
 
 def persist_key(
@@ -417,13 +493,18 @@ async def full_status() -> dict[str, Any]:
         }
 
     providers = {p: resolve_status(p) for p in sorted(ALLOWED_PROVIDERS)}
-    active_provider = _runner.active_provider()
-    active_status = providers.get(active_provider) or resolve_status(active_provider)
+    active = _runner.active_provider()
+    active_status = providers.get(active) or resolve_status(active)
 
-    if active_status["source"] not in ("env", "file"):
+    if _runner.credential_resolution_message(active) is not None:
         state = "not_configured"
-        message = "The Agent has no model provider key. It cannot run until one is set."
-    elif active_status["source"] == "env":
+        message = (
+            "The Agent has no model provider credential. It cannot run until one is set."
+        )
+    elif active in ENV_FIRST_PROVIDERS and active_status["source"] == "env":
+        # env-first providers only: env wins, a UI POST is a no-op (shadowed).
+        # File-first providers never report shadowed -- a UI value always wins
+        # over the env fallback (design §6 / owner decision 4).
         state = "configured_shadowed"
         message = "Embedded agent ready (using an environment-variable credential)."
     else:

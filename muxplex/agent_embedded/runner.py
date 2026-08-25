@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any
 
 from . import wire
+from .credentials import ENV_FIRST_PROVIDERS, ENV_VARS, resolve_file_first
 from .host_tool_glue import HostToolProxy, mount_host_tool_hook
 from .message_shape import extract_host_tools, split_history_and_prompt
 
@@ -143,6 +144,72 @@ def active_provider() -> str:
     return provider or _PROVIDER_ID
 
 
+def credential_resolution_message(provider: str) -> str | None:
+    """Return ``None`` if *provider*'s credential is resolvable for a turn, or
+    a "no credential" message. Strategy-aware (design §4.2): env-first providers
+    use ``resolve_credential_detailed`` (the runner's old path, unchanged);
+    file-first providers use :func:`resolve_file_first` -- ollama local is
+    zero-config (a default host always resolves), openrouter needs a key.
+    """
+    if provider in ENV_FIRST_PROVIDERS:
+        from amplifier_agent_cli.provider_sources import resolve_credential_detailed
+
+        resolution = resolve_credential_detailed(provider)
+        if not resolution.resolved:
+            return _no_credential_message(provider, resolution.env_var)
+        return None
+
+    resolved = resolve_file_first(provider)
+    if provider == "ollama":
+        # zero-config: a default localhost host always resolves (design §14.5).
+        # An unreachable host is a turn-time error, not a pre-turn gate failure.
+        if resolved["endpoint"]:
+            return None
+        return _no_credential_message(provider, ENV_VARS.get("ollama"))
+    # openrouter needs a key (the default endpoint alone is not enough).
+    if resolved["api_key"]:
+        return None
+    return _no_credential_message(provider, ENV_VARS.get(provider))
+
+
+def _mount_file_first(prepared: Any, provider: str, model_id: str) -> None:
+    """Mount a file-first provider (openrouter, ollama) into
+    ``prepared.mount_plan["providers"]`` by calling ``build_provider_entry``
+    directly and mutating the returned entry's ``api_key`` (design §1/§5.2).
+
+    ``inject_provider`` has no credentials-override parameter and re-asserts
+    env-first credentials after the ``extra_config`` overlay
+    (``_reassert_protected_keys``), so for these two providers it is bypassed
+    entirely: ``build_provider_entry`` builds the entry, then we overwrite the
+    env-first-resolved ``api_key`` with the file-first value. The endpoint
+    (``base_url`` / ``host``) is a config key, not a protected credential key,
+    so it passes through ``extra_config`` and survives.
+
+    openrouter reuses the **openai module** (no upstream openrouter module
+    exists; design §1/§14.2) with ``base_url`` pointed at OpenRouter's
+    Responses API. The live confirm-spike (design §8) gates this path.
+    """
+    from amplifier_agent_cli.provider_sources import build_provider_entry
+
+    resolved = resolve_file_first(provider)
+    module_name = "openai" if provider == "openrouter" else provider
+    cfg: dict[str, Any] = {"enable_prompt_caching": _ENABLE_PROMPT_CACHING}
+    if provider == "openrouter":
+        cfg["base_url"] = resolved["endpoint"] or "https://openrouter.ai/api/v1"
+    else:  # ollama
+        cfg["host"] = resolved["endpoint"] or "http://localhost:11434"
+
+    entry = build_provider_entry(
+        module_name, model_override=model_id, extra_config=cfg
+    )
+    api_key = resolved["api_key"] or ""
+    if api_key:
+        # _reassert_protected_keys already ran inside build_provider_entry before
+        # it returned; once we hold the dict, no upstream code re-asserts.
+        entry.setdefault("config", {})["api_key"] = api_key
+    prepared.mount_plan["providers"] = [entry]
+
+
 async def library_unavailable_reason() -> str | None:
     """Return ``None`` if amplifier-agent is importable (and its bundle
     preparable) in this process, or a human-readable reason it is not.
@@ -188,12 +255,7 @@ async def check_available() -> str | None:
     if reason:
         return reason
 
-    from amplifier_agent_cli.provider_sources import resolve_credential_detailed
-
-    resolution = resolve_credential_detailed(_PROVIDER_ID)
-    if not resolution.resolved:
-        return _no_credential_message(_PROVIDER_ID, resolution.env_var)
-    return None
+    return credential_resolution_message(active_provider())
 
 
 async def stream_embedded_chat_completion(
@@ -223,21 +285,17 @@ async def stream_embedded_chat_completion(
         yield wire.sse_error(str(exc)).encode()
         return
 
-    from amplifier_agent_cli.provider_sources import (
-        inject_provider,
-        resolve_credential_detailed,
-    )
+    from amplifier_agent_cli.provider_sources import inject_provider
     from amplifier_agent_lib.bundle.hook_streaming import mount as mount_streaming_hook
     from amplifier_agent_lib.protocol_points.defaults_http import (
         HttpAutoApprovalSystem,
         HttpQueueDisplaySystem,
     )
 
-    resolution = resolve_credential_detailed(_PROVIDER_ID)
-    if not resolution.resolved:
-        yield wire.sse_error(
-            _no_credential_message(_PROVIDER_ID, resolution.env_var)
-        ).encode()
+    provider = active_provider()
+    no_cred = credential_resolution_message(provider)
+    if no_cred:
+        yield wire.sse_error(no_cred).encode()
         return
 
     messages = body.get("messages") or []
@@ -260,13 +318,20 @@ async def stream_embedded_chat_completion(
     async with _create_session_lock:
         saved_providers = list(prepared.mount_plan.get("providers") or [])
         prepared.mount_plan["providers"] = []
-        inject_provider(
-            prepared,
-            _PROVIDER_ID,
-            model_override=model_id,
-            extra_config={"enable_prompt_caching": _ENABLE_PROMPT_CACHING},
-        )
         try:
+            if provider in ENV_FIRST_PROVIDERS:
+                # env-first providers: inject_provider resolves env-first
+                # internally (unchanged behavior for anthropic/openai).
+                inject_provider(
+                    prepared,
+                    provider,
+                    model_override=model_id,
+                    extra_config={"enable_prompt_caching": _ENABLE_PROMPT_CACHING},
+                )
+            else:
+                # file-first providers: bypass inject_provider (no credentials
+                # override + env-first reassert) -- build + mutate (design §1).
+                _mount_file_first(prepared, provider, model_id)
             session = await prepared.create_session(
                 session_id=sid, session_cwd=Path.cwd(), is_resumed=False
             )
