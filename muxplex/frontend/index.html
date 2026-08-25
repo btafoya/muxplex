@@ -782,17 +782,30 @@
                 <select id="agent-credential-provider" class="settings-select">
                   <option value="anthropic">Anthropic</option>
                   <option value="openai">OpenAI</option>
+                  <option value="openrouter">OpenRouter</option>
+                  <option value="ollama">Ollama (local)</option>
                 </select>
               </div>
               <div class="settings-field">
-                <label class="settings-label" for="agent-credential-key">API key</label>
+                <label class="settings-label" for="agent-credential-model">Model</label>
+                <select id="agent-credential-model" class="settings-select">
+                  <option value="">(loading...)</option>
+                </select>
+              </div>
+              <div class="settings-field" id="agent-credential-endpoint-field" hidden>
+                <label class="settings-label" for="agent-credential-endpoint">Endpoint (host URL / base URL)</label>
+                <input type="text" id="agent-credential-endpoint" class="settings-input"
+                       autocomplete="off" placeholder="http://localhost:11434" />
+              </div>
+              <div class="settings-field">
+                <label class="settings-label" for="agent-credential-key">API key (optional for Ollama local)</label>
                 <input type="password" id="agent-credential-key" class="settings-input"
                        autocomplete="off" placeholder="Paste the provider's API key" />
               </div>
               <div id="agent-credential-restart-warning" class="settings-helper hidden">
                 This may restart the Agent service. Any conversation in progress will be interrupted.
               </div>
-              <button id="agent-credential-submit-btn" type="submit" class="settings-action-btn">Save key</button>
+              <button id="agent-credential-submit-btn" type="submit" class="settings-action-btn">Save</button>
               <!-- div, not span: a rejected save renders a collapsed <details>
                    "technical detail" block in here (chat.js _renderCredentialFailure),
                    same disclosure appendToolError() uses in the chat panel -- a

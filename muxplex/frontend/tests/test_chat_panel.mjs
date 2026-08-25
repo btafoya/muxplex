@@ -117,6 +117,9 @@ function createDomEnvironment() {
       child.parentNode = this;
       return child;
     }
+    // A <select>'s .options is its live collection of <option> children; the
+    // agent model-picker reads .options.length / .options[0].value.
+    get options() { return this._children; }
     removeChild(child) {
       const i = this._children.indexOf(child);
       if (i !== -1) this._children.splice(i, 1);
@@ -331,11 +334,17 @@ function addAgentCredentialFormEls(panel) {
   const providerSelect = panel.document.createElement('select');
   providerSelect.id = 'agent-credential-provider';
   providerSelect.value = 'anthropic';
+  const modelSelect = panel.document.createElement('select');
+  modelSelect.id = 'agent-credential-model';
+  const endpointInput = panel.document.createElement('input');
+  endpointInput.id = 'agent-credential-endpoint';
+  const endpointField = panel.document.createElement('div');
+  endpointField.id = 'agent-credential-endpoint-field';
   const resultEl = panel.document.createElement('div');
   resultEl.id = 'agent-credential-result';
   const submitBtn = panel.document.createElement('button');
   submitBtn.id = 'agent-credential-submit-btn';
-  return { form, keyInput, providerSelect, resultEl, submitBtn };
+  return { form, keyInput, providerSelect, modelSelect, endpointInput, endpointField, resultEl, submitBtn };
 }
 
 /** Fetch stub for the Settings -> Agent credential form AND the chat
@@ -351,7 +360,16 @@ function addAgentCredentialFormEls(panel) {
  * always has something to talk to, exactly like settingsFetch() above. */
 function agentCredentialFetch(initialState) {
   var state = initialState; // "not_configured" | "configured"
-  var settings = { agentPanelOpen: false };
+  var settings = {
+    agentPanelOpen: false,
+    agent_selection: { provider: 'anthropic', model: 'claude-sonnet-5' },
+  };
+  var modelsByProvider = {
+    anthropic: ['claude-sonnet-5', 'claude-haiku-4-5-20251001'],
+    openai: ['gpt-5.4'],
+    openrouter: ['anthropic/claude-sonnet-5'],
+    ollama: ['llama3.2'],
+  };
   return async (url, opts) => {
     var method = (opts && opts.method) || 'GET';
     if (url === '/api/agent/provider-credential') {
@@ -384,6 +402,14 @@ function agentCredentialFetch(initialState) {
           }),
         };
       }
+    }
+    if (url.startsWith('/api/agent/models/')) {
+      var prov = decodeURIComponent(url.slice('/api/agent/models/'.length));
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ models: modelsByProvider[prov] || [], source: 'file' }),
+      };
     }
     if (url === '/api/settings') {
       if (method === 'GET') return { ok: true, status: 200, text: async () => JSON.stringify(settings) };
@@ -1091,6 +1117,31 @@ test('fx1: a rejected (bad) key leaves the chat panel gate exactly as it was', a
   // about whether the Agent is actually configured.
   assert.strictEqual(panel.els['chat-composer'].classList.contains('hidden'), true, 'composer must stay hidden after a rejected key');
   assert.strictEqual(panel.els['chat-gate'].classList.contains('hidden'), false, 'gate must stay visible after a rejected key');
+});
+
+test('provider selector: switching to ollama shows the endpoint field and loads its models', async () => {
+  const panel = loadChatPanel({ fetchImpl: agentCredentialFetch('not_configured') });
+  await new Promise((r) => setTimeout(r, 10)); // let init-time /api/settings GET settle
+
+  const formEls = addAgentCredentialFormEls(panel);
+  panel.credential.bindForm();
+  await waitUntil(() => formEls.modelSelect.options.length > 0, { label: 'initial anthropic models to load' });
+
+  // anthropic is key-only -> endpoint field hidden.
+  assert.strictEqual(formEls.endpointField.hidden, true, 'endpoint field hidden for anthropic');
+
+  // Switch to ollama -- endpoint field must become visible and its model list load.
+  formEls.providerSelect.value = 'ollama';
+  formEls.providerSelect._fire('change');
+  await waitUntil(() => Array.from(formEls.modelSelect.options).some((o) => o.value === 'llama3.2'), {
+    label: 'ollama models to load',
+  });
+  assert.strictEqual(formEls.endpointField.hidden, false, 'endpoint field visible for ollama');
+
+  // Switching back to anthropic hides the endpoint field again.
+  formEls.providerSelect.value = 'anthropic';
+  formEls.providerSelect._fire('change');
+  await waitUntil(() => formEls.endpointField.hidden, { label: 'endpoint field re-hidden for anthropic' });
 });
 
 test('fx1: window.muxplexAgentCredential.recheckGate is the real checkAgentGate (settings-close seam)', async () => {

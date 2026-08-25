@@ -3323,40 +3323,180 @@
     resultEl.appendChild(det);
   }
 
+  // Providers that carry a caller-supplied endpoint (host URL / base URL).
+  // Key-only providers (anthropic, openai) hide the endpoint field and reject
+  // an endpoint in the POST (the SS7.3 closure stays intact for them).
+  var _ENDPOINT_PROVIDERS = { openrouter: true, ollama: true };
+
+  /** Read agent_selection {provider, model} from /api/settings; never throws.
+   * Falls back to the panel's defaults if unset/missing/unreadable. */
+  async function _readAgentSelection() {
+    try {
+      var resp = await apiFetch("GET", "/api/settings");
+      if (resp.ok && resp.json && resp.json.agent_selection) {
+        var sel = resp.json.agent_selection;
+        return { provider: sel.provider || "anthropic", model: sel.model || MODEL };
+      }
+    } catch (e) { /* fall through to defaults */ }
+    return { provider: "anthropic", model: MODEL };
+  }
+
+  /** PATCH agent_selection, merging the patch onto the current value so a
+   * single-field change never clobbers the other. Fire-and-forget. */
+  async function _persistAgentSelection(patch) {
+    try {
+      var sel = Object.assign({}, await _readAgentSelection(), patch);
+      await apiFetch("PATCH", "/api/settings", {
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent_selection: sel }),
+      });
+    } catch (e) {
+      console.warn("agent: failed to persist agent_selection", e);
+    }
+  }
+
+  /** Fetch /api/agent/models/{provider} and populate the model <select>. On an
+   * empty list or failure, renders a placeholder option carrying the advisory
+   * (design §7). */
+  async function _loadModelsForProvider(modelSelect, provider) {
+    if (!modelSelect) return;
+    modelSelect.innerHTML = "";
+    var ph = document.createElement("option");
+    ph.value = "";
+    ph.textContent = "(loading...)";
+    modelSelect.appendChild(ph);
+    try {
+      var resp = await apiFetch("GET", "/api/agent/models/" + encodeURIComponent(provider));
+      var data = resp.ok && resp.json ? resp.json : { models: [] };
+      var models = data.models || [];
+      modelSelect.innerHTML = "";
+      if (!models.length) {
+        var empty = document.createElement("option");
+        empty.value = "";
+        empty.textContent = data.detail ? "no models: " + data.detail : "no models yet";
+        modelSelect.appendChild(empty);
+        return;
+      }
+      models.forEach(function (m) {
+        var opt = document.createElement("option");
+        opt.value = m;
+        opt.textContent = m;
+        modelSelect.appendChild(opt);
+      });
+    } catch (e) {
+      modelSelect.innerHTML = "";
+      var err = document.createElement("option");
+      err.value = "";
+      err.textContent = "could not load models";
+      modelSelect.appendChild(err);
+    }
+  }
+
+  function _toggleEndpointField(provider, endpointField) {
+    if (!endpointField) return;
+    endpointField.hidden = !_ENDPOINT_PROVIDERS[provider];
+  }
+
   function _bindAgentCredentialForm() {
     const form = document.getElementById("agent-credential-form");
     const keyInput = document.getElementById("agent-credential-key");
     const providerSelect = document.getElementById("agent-credential-provider");
+    const modelSelect = document.getElementById("agent-credential-model");
+    const endpointInput = document.getElementById("agent-credential-endpoint");
+    const endpointField = document.getElementById("agent-credential-endpoint-field");
     const resultEl = document.getElementById("agent-credential-result");
     const submitBtn = document.getElementById("agent-credential-submit-btn");
     if (!form || !keyInput || !providerSelect || !resultEl || !submitBtn) return;
 
+    // Restore the active provider + model from settings; populate the picker.
+    // modelSelect/endpointInput are optional -- an older fixture without them
+    // still works as the old key-only form.
+    (async function initSelection() {
+      var sel = await _readAgentSelection();
+      providerSelect.value = sel.provider;
+      MODEL = sel.model || MODEL;
+      _toggleEndpointField(sel.provider, endpointField);
+      if (modelSelect) {
+        await _loadModelsForProvider(modelSelect, sel.provider);
+        if (sel.model) modelSelect.value = sel.model;
+      }
+    })();
+
+    providerSelect.addEventListener("change", async function () {
+      var provider = providerSelect.value;
+      _toggleEndpointField(provider, endpointField);
+      await _persistAgentSelection({ provider: provider });
+      if (modelSelect) {
+        await _loadModelsForProvider(modelSelect, provider);
+        // Adopt the first available model for the new provider if the current
+        // MODEL isn't offered -- switching providers means switching models.
+        if (modelSelect.options.length && !modelSelect.value && modelSelect.options[0].value) {
+          modelSelect.value = modelSelect.options[0].value;
+        }
+        if (modelSelect.value) {
+          MODEL = modelSelect.value;
+          await _persistAgentSelection({ model: MODEL });
+        }
+      }
+    });
+
+    if (modelSelect) {
+      modelSelect.addEventListener("change", async function () {
+        if (modelSelect.value) {
+          MODEL = modelSelect.value;
+          await _persistAgentSelection({ model: MODEL });
+        }
+      });
+    }
+
     form.addEventListener("submit", async function (ev) {
       ev.preventDefault();
-      const apiKey = keyInput.value;
-      if (!apiKey) {
-        resultEl.textContent = "Enter a key first (clearing is a separate, explicit action).";
-        return;
+      var provider = providerSelect.value;
+      var apiKey = keyInput.value;
+      var endpoint = endpointInput ? endpointInput.value.trim() : "";
+      // Per-provider client-side validation mirrors the server's (design §4.1):
+      // key-only providers require a key and reject an endpoint; ollama requires
+      // an endpoint (host URL); openrouter requires a key (endpoint optional).
+      if (_ENDPOINT_PROVIDERS[provider]) {
+        if (provider === "ollama" && !endpoint) {
+          resultEl.textContent = "Enter the Ollama host URL (e.g. http://localhost:11434).";
+          return;
+        }
+        if (provider === "openrouter" && !apiKey) {
+          resultEl.textContent = "Enter the OpenRouter API key.";
+          return;
+        }
+      } else {
+        if (!apiKey) {
+          resultEl.textContent = "Enter a key first (clearing is a separate, explicit action).";
+          return;
+        }
+        if (endpoint) {
+          resultEl.textContent = "Provider " + provider + " is key-only; remove the endpoint.";
+          return;
+        }
       }
       submitBtn.disabled = true;
       resultEl.textContent = "Validating...";
       try {
+        var postBody = { provider: provider, api_key: apiKey || null };
+        if (_ENDPOINT_PROVIDERS[provider] && endpoint) postBody.endpoint = endpoint;
         const resp = await fetch("/api/agent/provider-credential", {
           method: "POST",
           headers: { "Content-Type": "application/json", Accept: "application/json" },
-          body: JSON.stringify({ provider: providerSelect.value, api_key: apiKey }),
+          body: JSON.stringify(postBody),
         });
         const data = await resp.json().catch(function () { return {}; });
         if (!resp.ok) {
           _renderCredentialFailure(resultEl, resp.status, data.detail || ("HTTP " + resp.status));
           return;
         }
-        // muxplex embedded credentials: a save attempted while the
-        // provider's env var is set is a deliberate NO-OP (env always
-        // wins -- "read env first"), never silently treated as a normal
-        // save. The typed key is intentionally left in the field so the
-        // user can see what they tried to enter while deciding whether to
-        // unset the environment variable instead.
+        // muxplex embedded credentials: a save attempted while an env-first
+        // provider's env var is set is a deliberate NO-OP (env always wins --
+        // "read env first"). The typed key is intentionally left in the field
+        // so the user can see what they tried while deciding whether to unset
+        // the environment variable instead. (File-first providers -- ollama,
+        // openrouter -- never no-op here: the UI is the source of truth.)
         if (data.no_op) {
           resultEl.textContent = "Not saved: " + (data.detail || "the environment variable takes precedence.");
           await _refreshAgentCredentialStatus();
