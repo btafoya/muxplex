@@ -160,6 +160,85 @@ muxplex service uninstall
 
 ---
 
+## Installing this fork on another server
+
+This repo is a **fork**. The package name is still `muxplex`, but the fork is
+**not published to PyPI** — a bare `uv tool install muxplex` (or `uvx muxplex`)
+resolves to the *original* upstream package, not this code. Always install from
+the fork's git URL.
+
+### 1. System prerequisites (on the other server)
+
+```bash
+# Python >=3.11
+python3 --version
+# uv
+curl -LsSf https://astral.sh/uv/install.sh | sh
+# tmux + ttyd (terminal rendering)
+sudo apt install tmux ttyd        # Ubuntu/WSL; brew install tmux ttyd on macOS
+```
+
+### 2. Install the fork from git
+
+```bash
+# Track main — gets the latest, upgradeable:
+uv tool install git+https://github.com/btafoya/muxplex
+
+# OR pin an exact commit for a reproducible server install:
+uv tool install git+https://github.com/btafoya/muxplex@bc4fb6f
+```
+
+A git (or local-path) install honors `[tool.uv.sources]` in `pyproject.toml`,
+so `tmux-kit` is pulled from its pinned git commit and `amplifier-agent` from
+git (it is source-only, not on PyPI). A built **wheel** would instead resolve
+`tmux-kit` from PyPI and lose the pin agreement — stick to git/local installs.
+
+### 3. Verify + install as a service
+
+```bash
+muxplex doctor            # check deps + config
+muxplex service install   # write user systemd unit, enable, start
+                          # prompts to set host 0.0.0.0 for LAN access
+muxplex service status
+```
+
+`muxplex service install` also runs `ensure_agent()`, which installs
+`amplifier-agent` from git automatically — no separate step. On a host without
+systemd (Unraid, BSD, a container), `service install` prints a clear error;
+run `muxplex serve` directly or under a supervisor instead.
+
+### 4. TLS (recommended for non-localhost — clipboard + PWA need a trusted origin)
+
+```bash
+muxplex setup-tls                 # auto: Tailscale / mkcert / self-signed
+muxplex setup-tls --method ca     # local CA for plain LAN names
+muxplex setup-tls --status
+```
+
+### 5. Auth + open
+
+```bash
+muxplex show-password             # default password auth
+muxplex reset-secret              # regenerate signing secret
+# browser: http://<server>:8088  (or the port you configured)
+```
+
+### Fork gotchas
+
+- **PyPI collision.** Package name is `muxplex` (same as upstream). The fork is
+  unpublished, so any unqualified `uv tool install muxplex` / `uvx muxplex` gets
+  the original — never this code. Always qualify with the git URL.
+- **Git-sourced deps.** `tmux-kit==0.4.0` pins to a git commit and
+  `amplifier-agent` / `amplifier-foundation` come from git. These resolve only
+  on git/local source installs; the wheel path pulls PyPI `tmux-kit` and drops
+  the pin agreement. Git install is the supported path.
+- **Pinning.** A pinned git *tag* reports "Nothing to upgrade" forever (see the
+  note in *Install Permanently* above). For a server, pin a **commit**
+  (`@<sha>`) — explicit and reproducible; upgrade by bumping the ref.
+- **No container image.** No Dockerfile ships here. Bare-metal/systemd only.
+
+---
+
 ## CLI Reference
 
 ```
