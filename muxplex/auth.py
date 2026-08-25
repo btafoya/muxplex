@@ -388,7 +388,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 username, _, pw = decoded.partition(":")
                 if self._check_credentials(username, pw):
                     return await call_next(request)
-            except Exception:
+            except ValueError:
+                # Malformed Basic header (bad base64 or non-utf8) -> 401, fail
+                # closed. Narrowed from a bare `except Exception` so a real bug
+                # in _check_credentials surfaces as a 500 instead of being
+                # masked as "Invalid credentials" on an auth path.
                 pass
             return JSONResponse({"detail": "Invalid credentials"}, status_code=401)
 
