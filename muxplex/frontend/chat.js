@@ -3397,6 +3397,16 @@
     endpointField.hidden = !_ENDPOINT_PROVIDERS[provider];
   }
 
+  // Settings -> Agent reopens the dialog (openSettings() in app.js) every
+  // time, calling bindForm() again on the SAME <form>/<select> elements each
+  // time -- without this guard, every reopen stacked another set of
+  // change/submit listeners on top of the last, so an N-times-opened dialog
+  // fired a provider change N times over (racing _loadModelsForProvider
+  // calls against each other and the just-made selection). The one-time
+  // listener wiring below is guarded by this; initSelection() still re-runs
+  // on every call so the form re-syncs from server state on every open.
+  var _agentCredentialFormBound = false;
+
   function _bindAgentCredentialForm() {
     const form = document.getElementById("agent-credential-form");
     const keyInput = document.getElementById("agent-credential-key");
@@ -3421,6 +3431,9 @@
         if (sel.model) modelSelect.value = sel.model;
       }
     })();
+
+    if (_agentCredentialFormBound) return;
+    _agentCredentialFormBound = true;
 
     providerSelect.addEventListener("change", async function () {
       var provider = providerSelect.value;
@@ -3515,6 +3528,23 @@
         resultEl.textContent = data.restarted
           ? "Key saved. Agent service restarted (" + data.detail + ")."
           : "Key saved. Takes effect on the next turn -- no restart needed.";
+        // The model list loaded on provider-select (or dialog-open) reflects
+        // whatever credential existed BEFORE this save -- for openrouter/
+        // ollama that's typically none yet, so the picker was showing "no
+        // models yet". A validated save is the connection going from not-ok
+        // to ok, so reload it now: this is what actually lets the user pick
+        // a model, rather than leaving them stuck until they close and
+        // reopen Settings.
+        if (modelSelect) {
+          await _loadModelsForProvider(modelSelect, provider);
+          if (modelSelect.options.length && !modelSelect.value && modelSelect.options[0].value) {
+            modelSelect.value = modelSelect.options[0].value;
+          }
+          if (modelSelect.value) {
+            MODEL = modelSelect.value;
+            await _persistAgentSelection({ model: MODEL });
+          }
+        }
         await _refreshAgentCredentialStatus();
         // muxplex-fx1 stale-gate fix: the panel's "Agent isn't set up" gate
         // (checkAgentGate()/setGateState() above) used to be re-checked ONLY

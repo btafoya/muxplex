@@ -1144,6 +1144,117 @@ test('provider selector: switching to ollama shows the endpoint field and loads 
   await waitUntil(() => formEls.endpointField.hidden, { label: 'endpoint field re-hidden for anthropic' });
 });
 
+test('provider selector: reopening Settings does not stack duplicate change/submit listeners', async () => {
+  // openSettings() (app.js) calls bindForm() every time the dialog opens --
+  // simulate that by calling it twice on the SAME elements, exactly like a
+  // close-then-reopen would. A single provider change afterwards must only
+  // trigger ONE /api/agent/models/<provider> fetch, not one per bind().
+  const panel = loadChatPanel({ fetchImpl: agentCredentialFetch('not_configured') });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const formEls = addAgentCredentialFormEls(panel);
+  panel.credential.bindForm();
+  await waitUntil(() => formEls.modelSelect.options.length > 0, { label: 'initial models to load' });
+
+  panel.credential.bindForm(); // simulates Settings closed and reopened
+  await new Promise((r) => setTimeout(r, 10)); // let its own initSelection() settle
+
+  const before = panel.fetchCalls.length;
+  formEls.providerSelect.value = 'ollama';
+  formEls.providerSelect._fire('change');
+  await waitUntil(() => Array.from(formEls.modelSelect.options).some((o) => o.value === 'llama3.2'), {
+    label: 'ollama models to load',
+  });
+  // Settle any duplicate in-flight work a stacked listener would have queued.
+  await new Promise((r) => setTimeout(r, 10));
+
+  const modelsCalls = panel.fetchCalls
+    .slice(before)
+    .filter((c) => c.url === '/api/agent/models/ollama');
+  assert.strictEqual(modelsCalls.length, 1, 'a single provider change must fetch models exactly once, not once per reopen');
+});
+
+// Fetch stub mirroring the real backend's per-provider gating (design §7 /
+// agent_embedded.credentials.list_provider_models): a file-first provider
+// (openrouter/ollama) has NO models until its credential is actually saved,
+// unlike agentCredentialFetch() above (which always serves a fixed list
+// regardless of save state, useful for the tests above but too permissive
+// to catch "the model list never refreshes after Save").
+function agentCredentialFetchGatedModels() {
+  var configured = new Set();
+  var settings = {
+    agentPanelOpen: false,
+    agent_selection: { provider: 'anthropic', model: 'claude-sonnet-5' },
+  };
+  var modelsByProvider = {
+    anthropic: ['claude-sonnet-5'],
+    openrouter: ['anthropic/claude-sonnet-5'],
+    ollama: ['llama3.2'],
+  };
+  return async (url, opts) => {
+    var method = (opts && opts.method) || 'GET';
+    if (url === '/api/agent/provider-credential') {
+      if (method === 'GET') {
+        return { ok: true, status: 200, json: async () => ({ state: 'not_configured', providers: {}, sidecar: 'running' }) };
+      }
+      if (method === 'POST') {
+        var body = JSON.parse(opts.body);
+        configured.add(body.provider);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, provider: body.provider, no_op: false, restarted: false, detail: 'Takes effect on the next turn.' }),
+        };
+      }
+    }
+    if (url.startsWith('/api/agent/models/')) {
+      var prov = decodeURIComponent(url.slice('/api/agent/models/'.length));
+      var models = configured.has(prov) ? (modelsByProvider[prov] || []) : [];
+      return { ok: true, status: 200, text: async () => JSON.stringify({ models: models, source: configured.has(prov) ? 'file' : 'not_set', detail: models.length ? undefined : 'no credential resolvable' }) };
+    }
+    if (url === '/api/settings') {
+      if (method === 'GET') return { ok: true, status: 200, text: async () => JSON.stringify(settings) };
+      if (method === 'PATCH') {
+        Object.assign(settings, JSON.parse(opts.body));
+        return { ok: true, status: 200, text: async () => JSON.stringify(settings) };
+      }
+    }
+    throw new Error('unexpected fetch url/method in test: ' + method + ' ' + url);
+  };
+}
+
+test('provider selector: saving a valid key refreshes the model list without reopening Settings', async () => {
+  const panel = loadChatPanel({ fetchImpl: agentCredentialFetchGatedModels() });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const formEls = addAgentCredentialFormEls(panel);
+  panel.credential.bindForm();
+  await new Promise((r) => setTimeout(r, 10)); // let initSelection()'s (empty) model load settle
+
+  // Switch to openrouter before any key is saved -- no credential yet, so
+  // the picker has nothing real to offer.
+  formEls.providerSelect.value = 'openrouter';
+  formEls.providerSelect._fire('change');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(
+    Array.from(formEls.modelSelect.options).some((o) => o.value === 'anthropic/claude-sonnet-5'),
+    false,
+    'no real model should be offered before the key is saved'
+  );
+
+  // Save a key for openrouter -- the "connection ok" step.
+  formEls.keyInput.value = 'or-v1-some-key';
+  formEls.form._fire('submit', { preventDefault: () => {} });
+  await waitUntil(() => formEls.submitBtn.disabled === false, { label: 'credential submit to finish' });
+
+  // The model picker must now reflect the newly-valid credential immediately
+  // -- the user should not have to close and reopen Settings to pick a model.
+  await waitUntil(
+    () => Array.from(formEls.modelSelect.options).some((o) => o.value === 'anthropic/claude-sonnet-5'),
+    { label: 'model list to refresh after a successful save' }
+  );
+});
+
 test('fx1: window.muxplexAgentCredential.recheckGate is the real checkAgentGate (settings-close seam)', async () => {
   // app.js's closeSettings() calls window.muxplexAgentCredential.recheckGate()
   // as a belt-and-suspenders re-check. This pins that the exposed function
