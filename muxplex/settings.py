@@ -91,8 +91,9 @@ DEFAULT_SETTINGS: dict = {
     # second constant drifts. Syncable -- a user's provider/model choice is a
     # preference they reasonably want on every device. The credential itself
     # (api_key/endpoint) lives in amplifier's credentials.json and is NEVER
-    # synced (see docs/plans/2026-08-25-openrouter-ollama-provider-design.md
-    # §3, §5). Defaults preserve today's behavior for existing installs.
+    # synced (see docs/designs/agent-credentials.md §3.6/§7.3 for the
+    # endpoint-provider risk acceptance). Defaults preserve today's behavior
+    # for existing installs.
     "agent_selection": {"provider": "anthropic", "model": "claude-sonnet-5"},
     # Terminal input over the API (POST /api/sessions/{name}/input).
     # SECURITY: this is remote-code-execution by design -- an agent typing

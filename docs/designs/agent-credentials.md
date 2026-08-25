@@ -273,8 +273,9 @@ parser against captured output, and file an upstream ask for `--json` on
 
 ### 3.6 Provider allowlist
 
-Accept **`anthropic`, `openai`** (key-only providers). Refuse everything else,
-with a specific reason:
+Accept **`anthropic`, `openai`** (key-only providers), and, by owner signoff,
+**`ollama`** and **`openrouter`** (endpoint-bearing providers). Refuse
+everything else, with a specific reason:
 
 - **`azure-openai` — refuse.** Its credentials entry carries an `endpoint` URL
   that the resolver feeds straight to the provider (`provider_sources.py:293-313`).
@@ -287,11 +288,25 @@ with a specific reason:
   upstream (`auth.py:74`), and a stored value would never reach the provider.
   Refuse in muxplex too, with the same explanation, so the user gets a real
   message instead of a subprocess error.
-- **`ollama` — refuse.** Its "credential" is a host URL, not a key. Same
-  redirect concern as Azure, minus the key. Out of scope.
+- **`ollama` — accept (owner signoff).** Its "credential" is a host URL, not a
+  key. This was originally refused (the redirect/exfiltration concern of §7.3
+  applies: a caller-supplied host URL can redirect every agent turn to a server
+  of the caller's choosing). It is now accepted by explicit owner decision —
+  see §7.3 below for the restated, accepted risk. ollama local is zero-config
+  (defaults to `http://localhost:11434`); ollama Cloud adds a bearer key.
+- **`openrouter` — accept (owner signoff).** openai-format (it exposes
+  `/api/v1/responses`), accepted with an editable `base_url` (default
+  `https://openrouter.ai/api/v1`). Same §7.3 endpoint concern as ollama: the
+  `base_url` is caller-supplied and unrestricted. Reuses amplifier's openai
+  provider module with a `base_url` override — no dedicated openrouter module
+  exists upstream.
 
 The allowlist is a **positive** list in muxplex. A new provider appearing
-upstream must not become settable by default.
+upstream must not become settable by default. The ollama/openrouter acceptance
+reopens the §7.3 endpoint channel deliberately, not by growth of the list —
+both are named in the implementation's `_AGENT_CREDENTIAL_ALLOWED_PROVIDERS`
+and `agent_embedded.credentials.ALLOWED_PROVIDERS` (a test pins the two stay
+equal).
 
 ---
 
@@ -452,6 +467,21 @@ That is an exfiltration channel for the most sensitive data in the system.
 providers, and the request body has **no `endpoint` field at all** — not an
 ignored one, not a validated one. Absent. Adding Azure support later means
 designing an endpoint allowlist first.
+
+**Reopened by owner signoff for ollama and openrouter (2026-08):** those two
+providers are now accepted (§3.6), and the request body carries an optional
+`endpoint` for them. The exfiltration channel described above is reopened
+deliberately, not accidentally — the owner accepts that an authenticated
+muxplex session (and, per 7.2 #4, any local process) can redirect ollama's
+host URL or openrouter's `base_url` to an arbitrary server, and therefore
+redirect every agent turn. The §7.4 hardening survives (length/charset +
+absolute-`http(s)`-URL bounds, no shell, never log the body, audit line with
+no key/endpoint material); the §7.1 structural mitigation is untouched (no
+generic HTTP tool, no generic `executeToolCall` — the agent itself cannot
+invoke the credential route). For the key-only providers (anthropic, openai)
+the `endpoint` field is still rejected — their §7.3 closure stays intact.
+If the deployment ever hosts untrusted muxplex sessions, this route needs its
+own auth (§12), not just the loopback bypass.
 
 ### 7.4 Endpoint hardening (all required)
 

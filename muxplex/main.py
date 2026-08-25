@@ -5481,11 +5481,11 @@ async def federation_generate_key() -> dict:
 # set` refuses it upstream and a stored value would never reach it.
 #
 # ollama and openrouter are now accepted by owner signoff (see
-# docs/plans/2026-08-25-openrouter-ollama-provider-requirements.md decision 1 +
-# design §13): the exfiltration channel is reopened deliberately. The risk is
-# restated in the design doc, not inherited silently. azure-openai and
-# github-copilot stay refused. A new provider appearing upstream must not
-# become settable by silently growing this set.
+# docs/designs/agent-credentials.md §3.6/§7.3): the exfiltration channel an
+# endpoint field opens is reopened deliberately. The risk is restated in that
+# doc, not inherited silently. azure-openai and github-copilot stay refused. A
+# new provider appearing upstream must not become settable by silently growing
+# this set.
 _AGENT_CREDENTIAL_ALLOWED_PROVIDERS = frozenset(
     {"anthropic", "openai", "openrouter", "ollama"}
 )
@@ -5565,7 +5565,7 @@ async def post_agent_provider_credential(
             detail=(
                 f"Provider {provider!r} is not settable from this UI (allowed: {allowed}). "
                 "azure-openai and github-copilot stay refused by design; see "
-                "docs/plans/2026-08-25-openrouter-ollama-provider-design.md §13."
+                "docs/designs/agent-credentials.md §3.6."
             ),
         )
     _validate_credential_fields(provider, payload.api_key, payload.endpoint)
