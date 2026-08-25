@@ -43,14 +43,19 @@ from typing import Any
 
 logger = logging.getLogger("muxplex.agent_embedded.credentials")
 
-#: Mirrors main.py's ``_AGENT_CREDENTIAL_ALLOWED_PROVIDERS`` -- key-only
-#: providers this UI may ever set. ``azure-openai``/``ollama`` carry a
-#: caller-controlled endpoint/host (see docs/designs/agent-credentials.md
-#: SS3.6/SS7.3); ``github-copilot`` is environment-only and ``auth set``
-#: refuses it upstream. Duplicated here (not imported from main.py) so this
-#: module has no dependency on the FastAPI app -- main.py imports FROM
-#: here, never the reverse. A test pins the two constants stay equal.
-ALLOWED_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai"})
+#: Mirrors main.py's ``_AGENT_CREDENTIAL_ALLOWED_PROVIDERS`` -- providers this
+#: UI may ever set. Originally only anthropic/openai (key-only); ollama and
+#: openrouter are now accepted by owner signoff (see
+#: docs/plans/2026-08-25-openrouter-ollama-provider-requirements.md decision 1
+#: and design §13 -- the caller-controlled-endpoint exfiltration channel of
+#: docs/designs/agent-credentials.md SS3.6/SS7.3 is reopened deliberately).
+#: ``azure-openai``/``github-copilot`` stay refused. Duplicated here (not
+#: imported from main.py) so this module has no dependency on the FastAPI app --
+#: main.py imports FROM here, never the reverse. A test pins the two constants
+#: stay equal.
+ALLOWED_PROVIDERS: frozenset[str] = frozenset(
+    {"anthropic", "openai", "openrouter", "ollama"}
+)
 
 
 def _mask(value: str) -> str:

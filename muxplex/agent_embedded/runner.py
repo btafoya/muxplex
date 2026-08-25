@@ -122,15 +122,25 @@ async def _get_prepared() -> Any:
 
 def active_provider() -> str:
     """Return the provider short-name the embedded runner actually mounts
-    for a turn (currently always ``"anthropic"`` -- see ``_PROVIDER_ID``
-    above; multi-provider selection is out of scope for this pass).
+    for a turn, read from the ``agent_selection.provider`` setting (design
+    §5.1) -- replacing the old hardcoded ``_PROVIDER_ID``. Falls back to
+    ``_PROVIDER_ID`` (``"anthropic"``) when the setting is absent or
+    unreadable, so existing installs and any settings-read failure keep
+    today's behavior.
 
     Exposed as a function (not a bare module constant re-export) so
     ``credentials.py``'s status/gating logic depends on the runner's OWN
     notion of "the provider that matters", rather than a second copy of
     the same string living in a sibling file.
     """
-    return _PROVIDER_ID
+    try:
+        from muxplex.settings import load_settings
+
+        sel = load_settings().get("agent_selection") or {}
+        provider = sel.get("provider") if isinstance(sel, dict) else None
+    except Exception:  # noqa: BLE001 -- a settings read must never crash a turn/status
+        provider = None
+    return provider or _PROVIDER_ID
 
 
 async def library_unavailable_reason() -> str | None:

@@ -84,6 +84,16 @@ DEFAULT_SETTINGS: dict = {
     # (/tmp/tmux-$UID), silently missing every session the user actually has.
     "tmux_socket_dir": "",
     "multi_device_enabled": False,
+    # Active agent provider + model for the embedded runner. The runner reads
+    # `provider` at turn time (replacing the old hardcoded _PROVIDER_ID) and
+    # sends `model` per turn (replacing the panel's hardcoded claude-sonnet-5).
+    # Single source of truth: the panel reads this via the settings API, so no
+    # second constant drifts. Syncable -- a user's provider/model choice is a
+    # preference they reasonably want on every device. The credential itself
+    # (api_key/endpoint) lives in amplifier's credentials.json and is NEVER
+    # synced (see docs/plans/2026-08-25-openrouter-ollama-provider-design.md
+    # §3, §5). Defaults preserve today's behavior for existing installs.
+    "agent_selection": {"provider": "anthropic", "model": "claude-sonnet-5"},
     # Terminal input over the API (POST /api/sessions/{name}/input).
     # SECURITY: this is remote-code-execution by design -- an agent typing
     # into a shell pane runs whatever it types.
@@ -593,6 +603,9 @@ SYNCABLE_KEYS: frozenset[str] = frozenset(
         "default_session",
         "window_size_largest",
         "auto_open_created",
+        # Agent provider/model preference (the credential itself is NOT synced
+        # -- it lives in amplifier's credentials.json).
+        "agent_selection",
         # Schema version — sent so peers can detect our version, but never
         # accepted from the wire (see apply_synced_settings).
         "_schema_version",

@@ -30,3 +30,5 @@ Thumbs.db
 *.swo
 DONE.json
 .amplifier/
+IMPLEMENTATION_PLAN.md
+docs/plans/

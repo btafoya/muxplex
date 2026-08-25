@@ -5472,20 +5472,42 @@ async def federation_generate_key() -> dict:
 # not own).
 # ---------------------------------------------------------------------------
 
-# Positive allowlist (SS3.6/SS7.3). azure-openai and ollama both carry a
-# caller-controlled URL (an `endpoint` field / a host) that the resolver
-# feeds straight to the provider -- accepting either here would let a
-# browser-reachable write redirect all model traffic, including whatever
-# terminal scrollback the agent has read, to a server of the caller's
-# choosing. github-copilot is environment-only; `auth set` refuses it
-# upstream and a stored value would never reach the provider anyway. A new
-# provider appearing upstream must not become settable by silently growing
-# this set.
-_AGENT_CREDENTIAL_ALLOWED_PROVIDERS = frozenset({"anthropic", "openai"})
+# Positive allowlist. Originally (docs/designs/agent-credentials.md SS3.6/SS7.3)
+# only anthropic/openai were accepted: azure-openai and ollama carry a
+# caller-controlled URL (an `endpoint` / host) the resolver feeds straight to
+# the provider, and accepting it would let a browser-reachable write redirect
+# all model traffic -- including terminal scrollback the agent has read -- to
+# a server of the caller's choosing. github-copilot is environment-only; `auth
+# set` refuses it upstream and a stored value would never reach it.
+#
+# ollama and openrouter are now accepted by owner signoff (see
+# docs/plans/2026-08-25-openrouter-ollama-provider-requirements.md decision 1 +
+# design §13): the exfiltration channel is reopened deliberately. The risk is
+# restated in the design doc, not inherited silently. azure-openai and
+# github-copilot stay refused. A new provider appearing upstream must not
+# become settable by silently growing this set.
+_AGENT_CREDENTIAL_ALLOWED_PROVIDERS = frozenset(
+    {"anthropic", "openai", "openrouter", "ollama"}
+)
+
+# Providers that keep the env-first resolution model: env wins, a UI POST is a
+# no-op when env is set (configured_shadowed). The two endpoint providers
+# (openrouter, ollama) are file-first -- UI is source of truth, env is a
+# first-run fallback only (design §3).
+_ENV_FIRST_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai"})
 
 _AGENT_PROVIDER_ENV_VARS: dict[str, str] = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "ollama": "OLLAMA_API_KEY",  # optional -- ollama local needs no key
+}
+
+# Endpoint/host env vars for the file-first providers (env as first-run
+# fallback default). Key-only providers have no host env var.
+_AGENT_PROVIDER_HOST_ENV_VARS: dict[str, str] = {
+    "ollama": "OLLAMA_HOST",
+    "openrouter": "OPENROUTER_BASE_URL",
 }
 
 # Serializes validate -> persist so two racing requests can't interleave
@@ -5496,14 +5518,17 @@ _agent_credential_lock = asyncio.Lock()
 class ProviderCredentialRequest(BaseModel):
     """POST body for /api/agent/provider-credential.
 
-    Deliberately has NO `endpoint` field -- not ignored, not validated,
-    ABSENT (SS7.3/SS9's schema-shape test pins this). Adding one later for
-    Azure support means designing an endpoint allowlist first; it is not a
-    matter of adding a field to this model.
+    `api_key` and `endpoint` are both optional at the schema level; the route
+    enforces per-provider requirements (design §4.1): anthropic/openai require
+    `api_key` and reject `endpoint`; openrouter requires `api_key` (endpoint
+    optional, defaults to https://openrouter.ai/api/v1); ollama requires
+    `endpoint` (host URL) and makes `api_key` optional. Length/charset bounds
+    on both fields are enforced in the route (SS7.4).
     """
 
     provider: str
-    api_key: str
+    api_key: str | None = None
+    endpoint: str | None = None
 
 
 @app.get("/api/agent/provider-credential")

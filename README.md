@@ -438,6 +438,7 @@ syncs it. See [Editing local-file-only keys](#editing-local-file-only-keys) belo
 | `federation_key` | `""` | Server-to-server authentication key for federation |
 | `remote_instances` | `[]` | Remote muxplex instances to aggregate |
 | `multi_device_enabled` | `false` | Enable multi-instance federation |
+| `agent_selection` | `{"provider": "anthropic", "model": "claude-sonnet-5"}` | Active agent provider + model for the embedded runner. The runner reads `provider` at turn time (replacing the old hardcoded default) and sends `model` per turn (replacing the panel's hardcoded model). Allowed providers: `anthropic`, `openai`, `openrouter`, `ollama`. The credential itself (api_key/endpoint) lives in amplifier's `credentials.json` and is never synced — only this preference federates. Defaults preserve today's behavior. See `docs/plans/2026-08-25-openrouter-ollama-provider-design.md`. |
 | `tls_cert` † | `""` | Path to TLS certificate file (empty = HTTP) |
 | `tls_key` † | `""` | Path to TLS private key file (empty = HTTP) |
 | `fontSize` | `14` | Terminal font size (px) |

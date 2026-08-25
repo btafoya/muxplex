@@ -918,11 +918,14 @@ def _agent_import_probe() -> tuple[str | None, str | None]:
 #: (mirrors `agent_embedded.credentials.ALLOWED_PROVIDERS` -- duplicated,
 #: not imported: `agent_embedded` is muxplex's OWN optional package, and
 #: this module must keep working via `muxplex ensure-agent` even before
-#: that package's own dependencies exist. Both lists are the same two
-#: providers on purpose; nothing here special-cases which one is "the
-#: default" -- `runner.active_provider()` can mount either one a user
-#: picks, so both must be ready.)
-_AGENT_PANEL_PROVIDERS: tuple[str, ...] = ("anthropic", "openai")
+#: that package's own dependencies exist. `openrouter` is intentionally NOT
+#: listed here: it reuses the openai provider module with a base_url override
+#: (design §1/§5), so it has no `amplifier_module_provider_openrouter` package
+#: to import-probe. `ollama` ships its own module and is installed by the
+#: bundle-prepare step. Nothing here special-cases which one is "the
+#: default" -- `runner.active_provider()` can mount whichever one a user
+#: picks, so every listed provider must be ready.)
+_AGENT_PANEL_PROVIDERS: tuple[str, ...] = ("anthropic", "openai", "ollama")
 
 
 def _provider_module_import_name(provider: str) -> str:

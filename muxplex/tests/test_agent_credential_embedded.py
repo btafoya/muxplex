@@ -134,23 +134,28 @@ def _assume_library_available(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_request_model_has_no_endpoint_field():
-    """The request schema must not carry an `endpoint` field -- not
-    ignored, not validated, ABSENT. Adding one later for Azure support
-    means designing an endpoint allowlist first; this test makes that a
-    deliberate, visible act instead of an accidental one."""
+def test_request_model_has_optional_endpoint_and_api_key():
+    """The request schema carries `endpoint` and `api_key` as OPTIONAL fields
+    (design §4.1): per-provider field requirements are enforced in the route,
+    not the schema, because ollama needs a host but no key and anthropic needs
+    a key but no endpoint. `provider` stays required. This pins the schema
+    shape so a future change is a deliberate, visible act."""
     fields = ProviderCredentialRequest.model_fields
-    assert "endpoint" not in fields
-    assert set(fields) == {"provider", "api_key"}
+    assert set(fields) == {"provider", "api_key", "endpoint"}
+    assert ProviderCredentialRequest.model_fields["api_key"].is_required() is False
+    assert ProviderCredentialRequest.model_fields["endpoint"].is_required() is False
+    assert ProviderCredentialRequest.model_fields["provider"].is_required() is True
 
 
-def test_allowlist_is_exactly_anthropic_and_openai():
-    """azure-openai and ollama carry a caller-controlled endpoint/host the
-    resolver would feed straight to the provider; github-copilot is
-    environment-only. Also pins that `agent_embedded.credentials`'s own
-    copy of this set (duplicated so that module has no import dependency
-    on main.py -- see its docstring) never drifts from this one."""
-    assert _AGENT_CREDENTIAL_ALLOWED_PROVIDERS == frozenset({"anthropic", "openai"})
+def test_allowlist_is_exactly_four_providers():
+    """ollama and openrouter are accepted by owner signoff (requirements
+    decision 1 / design §13); azure-openai and github-copilot stay refused.
+    Also pins that `agent_embedded.credentials`'s own copy of this set
+    (duplicated so that module has no import dependency on main.py -- see
+    its docstring) never drifts from this one."""
+    assert _AGENT_CREDENTIAL_ALLOWED_PROVIDERS == frozenset(
+        {"anthropic", "openai", "openrouter", "ollama"}
+    )
     assert (
         agent_embedded_credentials.ALLOWED_PROVIDERS
         == _AGENT_CREDENTIAL_ALLOWED_PROVIDERS
@@ -158,11 +163,12 @@ def test_allowlist_is_exactly_anthropic_and_openai():
 
 
 @pytest.mark.parametrize(
-    "provider", ["azure-openai", "ollama", "github-copilot", "made-up-provider"]
+    "provider", ["azure-openai", "github-copilot", "made-up-provider"]
 )
 def test_post_rejects_non_allowlisted_providers(provider, monkeypatch):
     """A disallowed provider is refused with 400 BEFORE any validation is
-    attempted -- validation/persistence must never even be attempted."""
+    attempted -- validation/persistence must never even be attempted. ollama
+    is now ALLOWED, so it is not in this parametrize."""
     called = {"validate": False}
 
     async def _fail_if_called(*_a, **_kw):
@@ -592,6 +598,9 @@ def test_post_embedded_unreachable_is_502_and_never_persisted(monkeypatch, tmp_p
 def test_post_embedded_rejects_non_allowlisted_provider_before_any_validation(
     monkeypatch,
 ):
+    """azure-openai stays refused even though ollama/openrouter (also
+    endpoint-carrying) are now accepted by owner signoff -- the signoff is
+    specific to those two, not a general "endpoints allowed" rule."""
     called = {"validate": False}
 
     async def _fail_if_called(*_a, **_kw):
@@ -603,7 +612,7 @@ def test_post_embedded_rejects_non_allowlisted_provider_before_any_validation(
     client = _authed_client()
     resp = client.post(
         "/api/agent/provider-credential",
-        json={"provider": "ollama", "api_key": "sk-whatever"},
+        json={"provider": "azure-openai", "api_key": "sk-whatever"},
     )
     assert resp.status_code == 400
     assert not called["validate"]
