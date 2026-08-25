@@ -506,8 +506,19 @@ def _patch_provider_loading(
         monkeypatch.setattr(models_mod, "_load_provider_module", _raise)
         return
 
+    class _FactoryClass:
+        """`__new__` returning something that isn't an instance of `cls`
+        skips `__init__` entirely, so this stands in for a provider class
+        under ANY constructor call shape -- including credentials._load_-
+        provider_instance's direct `provider_class(host=..., ...)` call for
+        ollama, which bypasses the (also mocked, for non-ollama providers)
+        _try_instantiate_provider below."""
+
+        def __new__(cls, *args, **kwargs):
+            return provider_instance
+
     monkeypatch.setattr(models_mod, "_load_provider_module", lambda _p: object())
-    monkeypatch.setattr(models_mod, "load_provider_class", lambda _p: object)
+    monkeypatch.setattr(models_mod, "load_provider_class", lambda _p: _FactoryClass)
     monkeypatch.setattr(
         models_mod,
         "_try_instantiate_provider",
@@ -580,6 +591,71 @@ async def test_validate_key_never_persists_anything(monkeypatch, tmp_path):
     )
     await agent_embedded_credentials.validate_key("anthropic", "sk-bad")
     assert not (tmp_path / "credentials.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# Regression: amplifier_agent_cli.admin.models._try_instantiate_provider's
+# multi-signature guesser tries `provider_class(api_key=..., config=...)`
+# FIRST for every provider. The real OllamaProvider's __init__ accepts that
+# shape happily (host stays None, its SDK client builds lazily), so the
+# guesser "succeeds" with no host at all -- the failure only surfaces later,
+# deep inside list_models(), as a bare
+# ValueError("host must be provided for API calls") misclassified as
+# "unreachable" (validate_key) or "no models: ValueError: ..." (the Settings
+# -> Agent model picker). _patch_provider_loading() above mocks
+# _try_instantiate_provider itself, which hides this ordering bug entirely --
+# these two tests leave it as the REAL library implementation and only fake
+# the provider class, with the exact permissive constructor signature that
+# trips it, to reproduce and pin the fix in credentials._load_provider_instance.
+# ---------------------------------------------------------------------------
+
+
+class _RealSignatureOllamaProvider:
+    """Mimics amplifier_module_provider_ollama.OllamaProvider's real
+    __init__: `host` defaults to None, construction never fails regardless
+    of which kwargs are passed, and only a later API call raises if host
+    was never set."""
+
+    def __init__(self, host=None, config=None, coordinator=None, api_key=None, add_cost=None):
+        self.host = host
+
+    async def list_models(self):
+        if self.host is None:
+            raise ValueError("host must be provided for API calls")
+        return [_FakeModel("llama3.2")]
+
+
+def _patch_ollama_class_with_real_instantiate_heuristic(monkeypatch):
+    """Like _patch_provider_loading(), but leaves _try_instantiate_provider
+    as the real library function -- only load_provider_class is faked, with
+    a class carrying Ollama's real problem constructor shape."""
+    import amplifier_agent_cli.admin.models as models_mod
+
+    monkeypatch.setattr(models_mod, "_load_provider_module", lambda _p: object())
+    monkeypatch.setattr(
+        models_mod, "load_provider_class", lambda _p: _RealSignatureOllamaProvider
+    )
+
+
+@needs_amplifier_agent_cli
+async def test_validate_key_ollama_gets_a_real_host_despite_the_guesser_ordering(monkeypatch):
+    _patch_ollama_class_with_real_instantiate_heuristic(monkeypatch)
+    verdict, detail = await agent_embedded_credentials.validate_key(
+        "ollama", None, "http://localhost:11434"
+    )
+    assert verdict == "host_ok"
+    assert "1 model" in detail
+
+
+@needs_amplifier_agent_cli
+async def test_list_provider_models_ollama_gets_a_real_host_despite_the_guesser_ordering(
+    monkeypatch, tmp_path
+):
+    _patch_ollama_class_with_real_instantiate_heuristic(monkeypatch)
+    agent_embedded_credentials.persist_key("ollama", None, "http://localhost:11434")
+    result = await agent_embedded_credentials.list_provider_models("ollama")
+    assert result["models"] == ["llama3.2"]
+    assert not result.get("detail")
 
 
 # ---------------------------------------------------------------------------

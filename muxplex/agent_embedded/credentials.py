@@ -268,10 +268,28 @@ def _load_provider_instance(
     provider_class = load_provider_class(module)
     if provider_class is None:
         return None, ("error", f"no provider class found for {provider!r}")
-    instance = _try_instantiate_provider(
-        provider_class,
-        credentials=_validation_credentials(provider, api_key, endpoint),
-    )
+
+    creds = _validation_credentials(provider, api_key, endpoint)
+    if provider == "ollama":
+        # _try_instantiate_provider tries `provider_class(api_key=..., config=...)`
+        # FIRST for every provider (its shared multi-signature guesser).
+        # OllamaProvider's real __init__ accepts that shape fine -- host
+        # stays None, its SDK client builds lazily -- so the guesser
+        # "succeeds" with no host at all, and the failure only surfaces
+        # later, deep inside list_models(), as a bare
+        # ValueError("host must be provided for API calls") misclassified as
+        # "unreachable". ollama's constructor kwarg is known (`host`), so
+        # instantiate it directly instead of trusting the ambiguous guesser.
+        try:
+            instance = provider_class(host=creds["host"], api_key=api_key or None, config={})
+        except Exception as exc:  # noqa: BLE001 -- surfaced like the guesser's own failure
+            return None, (
+                "error",
+                f"could not instantiate the {provider!r} provider class: {exc}",
+            )
+        return instance, None
+
+    instance = _try_instantiate_provider(provider_class, credentials=creds)
     if instance is None:
         return None, ("error", f"could not instantiate the {provider!r} provider class")
     return instance, None
